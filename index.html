@@ -2682,9 +2682,29 @@ service cloud.firestore {
       const cTime = String(candidate.time || '').trim();
       const cMerch = String(candidate.merchant || '').trim().toLowerCase();
       const cAmt = Math.round(Number(candidate.amount) || 0);
+      const cType = candidate.entryType === 'income' ? 'income' : 'expense';
       if (!cDate || !cMerch || cAmt <= 0) return false;
 
-      const allExisting = [...state.expenses, ...extraPool];
+      if (cType === 'income') {
+        const allIncomes = [
+          ...state.incomes.map((inc) => ({
+            entryType: 'income',
+            date: inc.date,
+            time: inc.time || '',
+            merchant: inc.source,
+            amount: inc.amount
+          })),
+          ...extraPool.filter((x) => x.entryType === 'income')
+        ];
+        return allIncomes.some((ex) => {
+          const exDate = String(ex.date || '').trim();
+          const exMerch = String(ex.merchant || '').trim().toLowerCase();
+          const exAmt = Math.round(Number(ex.amount) || 0);
+          return exDate === cDate && exMerch === cMerch && exAmt === cAmt;
+        });
+      }
+
+      const allExisting = [...state.expenses, ...extraPool.filter((x) => x.entryType !== 'income')];
       return allExisting.some((ex) => {
         const exDate = String(ex.date || '').trim();
         const exTime = String(ex.time || '').trim();
@@ -2701,15 +2721,23 @@ service cloud.firestore {
       const rawMerch = String(rawItem.merchant || '').trim();
       const amt = Math.round(Number(rawItem.amount) || 0);
 
-      if (rawItem.isSuspectFake === true) return true;
       if (amt <= 0) return true;
-      // Missing explicit date in screenshot
+      // Missing explicit date in screenshot -> genuine suspect
       if (!rawDate || !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return true;
-      // Missing merchant/recipient or generic placeholder without real target
+      // Missing merchant/recipient completely
       if (!rawMerch || rawMerch.length < 2) return true;
-      const fakeMerchPattern = /^(기타|미상|내역없음|가맹점없음|잔액|계좌잔액|현재잔액|총이용금액|이용금액|합계|총액|결제예정금액|청구금액|월이용금액|\d[\d,\s원]*)$/;
-      if (fakeMerchPattern.test(rawMerch.replace(/\s+/g, ''))) return true;
-      if (/잔액|총\s*이용|이용\s*합계|결제\s*예정|최근\s*\d+일/.test(rawMerch)) return true;
+
+      const compactMerch = rawMerch.replace(/\s+/g, '');
+      // Summary / balance labels that are never real individual transactions
+      const summaryLabelPattern = /^(기타|미상|내역없음|가맹점없음|잔액|계좌잔액|현재잔액|총이용금액|이용금액|합계|총액|결제예정금액|청구금액|월이용금액)$/;
+      if (summaryLabelPattern.test(compactMerch)) return true;
+      if (/^(잔액|총\s*이용|이용\s*합계|결제\s*예정|최근\s*\d+일)/.test(rawMerch)) return true;
+
+      // Pure numbers are valid if they are account/auto-transfer numbers (e.g. 01392341223, 1002-123-456789)
+      // Only suspect if the numeric string is literally the exact same number as the transaction amount
+      const digitsOnly = compactMerch.replace(/[-원,]/g, '');
+      if (/^\d+$/.test(digitsOnly) && Number(digitsOnly) === amt) return true;
+
       return false;
     }
 
@@ -2727,25 +2755,28 @@ service cloud.firestore {
       const base64Data = dataUrl.split(',')[1];
       const mimeType = dataUrl.split(';')[0].replace('data:', '') || 'image/jpeg';
 
-      const prompt = `당신은 한국 부부 가계부 정산 전문가입니다. 업로드된 카드 승인 내역, 은행 계좌이체 내역, 쇼핑몰 결제 내역 스크린샷에서 **실제 개별 결제/출금 내역만** 정확히 추출하세요.
+      const prompt = `당신은 한국 부부 가계부 정산 전문가입니다. 업로드된 카드 승인 내역, 은행 계좌 입출금·이체 내역, 쇼핑몰 결제 내역 스크린샷에서 **실제 개별 결제/출금 내역(expense)과 현금/계좌 입금 내역(income)을 모두** 정확히 추출하세요.
 
-[매우 중요한 제외 및 판별 규칙]
-1. 화면 상단의 '총 이용금액', '30일간 이용금액', '결제예정금액', '합계', 그리고 은행 계좌 거래내역 옆에 작게 적힌 '잔액(남은 잔액)' 숫자는 절대 결제 내역으로 뽑지 마세요.
-2. 결제 날짜가 이미지에 실제로 적혀 있지 않으면 절대 오늘 날짜나 임의의 날짜를 지어내지 말고 "date": "" (빈 문자열)로 두세요.
-3. 가맹점명이나 이체 대상(받는 분)이 이미지에 없으면 절대 '기타'라고 지어내지 말고 "merchant": "" (빈 문자열)로 두세요.
-4. 날짜나 가맹점 없이 숫자만 덩그러니 있거나 상단 요약/잔액으로 의심되는 항목은 "isSuspectFake": true 로 표시하세요.
-
+[매우 중요한 추출·구분·제외 규칙]
+1. 계좌 거래내역에 '+' 표시가 있거나 파란색/초록색 입금 금액으로 찍힌 내역(월급, 이체 입금, 본인 이름이나 배우자 이름으로 계좌에 입금된 건 포함)은 절대 빼먹지 말고 "entryType": "income" 으로 추출하세요! (본인 이름 이체 입금도 생활비 통장 입금이므로 반드시 포함하세요.)
+2. 카드 승인 내역이나 계좌 출금('-') 내역은 "entryType": "expense" 로 추출하세요.
+3. 은행 계좌 거래내역에서 적요(보낸분/받는분)가 '자동이체', '01392341223', '1002-123-456789'처럼 계좌번호나 거래번호 숫자로만 표기된 항목도 유효한 날짜와 금액이 함께 있다면 정상적인 실제 입출금 내역입니다! 적요가 계좌번호 숫자라는 이유만으로 누락하거나 가짜로 분류하지 말고 그대로 추출하세요.
+4. 화면 상단의 '총 이용금액', '30일간 이용금액', '결제예정금액', '합계', 그리고 은행 계좌 거래내역 옆에 작게 적힌 '잔액(남은 잔액)' 숫자는 절대 내역으로 뽑지 마세요.
+5. 결제/입금 날짜가 이미지에 실제로 적혀 있지 않으면 절대 오늘 날짜나 임의의 날짜를 지어내지 말고 "date": "" (빈 문자열)로 두세요.
+6. 가맹점명이나 입금자/이체 대상(계좌번호 적요 포함)이 이미지에 없으면 절대 '기타'라고 지어내지 말고 "merchant": "" (빈 문자열)로 두세요.
+7. 날짜가 없거나 상단 총합계·잔액 숫자를 잘못 뽑았을 때만 "isSuspectFake": true 로 표시하세요.
 반드시 아래 JSON 배열 형식으로만 응답하세요(마크다운 백틱 없이 순수 JSON만 출력):
 [
   {
+    "entryType": "expense 또는 income (입금/플러스 금액이면 반드시 'income', 결제/출금이면 'expense')",
     "date": "YYYY-MM-DD (이미지에 날짜가 안 보이면 반드시 빈 문자열 '')",
     "time": "HH:MM (24시간 형식, 시간 정보가 없으면 빈 문자열 '')",
-    "merchant": "가맹점명 또는 이체 대상 (안 보이면 빈 문자열 '')",
-    "amount": 숫자(원 단위 정수, 취소건·잔액·총합계는 제외),
+    "merchant": "가맹점명, 입금자명 또는 이체 대상 (안 보이면 빈 문자열 '')",
+    "amount": 숫자(원 단위 정수, 부호 제외 양수, 잔액·총합계는 제외),
     "paymentMethod": "카드 또는 현금 (계좌이체/출금/현금영수증이면 '현금', 신용/체크카드면 '카드')",
-    "category": "다음 중 정확히 하나: 식비, 카페·간식, 장보기·생활, 교통·차량, 쇼핑·의류, 주거·관리, 의료·건강, 문화·여행, 경조사·선물, 구독·통신, 기타",
-    "installmentMonths": 숫자(일시불이면 1, 3개월 할부면 3 등),
-    "isSuspectFake": boolean(가맹점이나 날짜가 없거나 잔액·총합계 숫자일 가능성이 있으면 true, 정상 개별 결제면 false)
+    "category": "expense일 때: 식비, 카페·간식, 장보기·생활, 교통·차량, 쇼핑·의류, 주거·관리, 의료·건강, 문화·여행, 경조사·선물, 구독·통신, 기타 중 하나 / income일 때: 월급, 용돈, 중고판매, 상여·보너스, 이자·환급, 기타 입금 중 하나",
+    "installmentMonths": 숫자(일시불 또는 income이면 1, 3개월 할부면 3 등),
+    "isSuspectFake": boolean(가맹점/입금자나 날짜가 없거나 잔액·총합계 숫자일 가능성이 있으면 true, 정상 거래면 false)
   }
 ]`;
 
@@ -2765,7 +2796,8 @@ service cloud.firestore {
           }],
           generationConfig: {
             temperature: 0.1,
-            responseMimeType: 'application/json'
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingBudget: 0 }
           }
         })
       });
@@ -2805,51 +2837,71 @@ service cloud.firestore {
       const collected = [];
       let failedCount = 0;
       let lastErrorMsg = '';
+      let completedCount = 0;
 
-      for (let i = 0; i < selectedFiles.length; i++) {
-        if (badgeEl) {
-          badgeEl.classList.remove('hidden');
-          badgeEl.textContent = `${i + 1} / ${selectedFiles.length}장`;
-        }
-        if (titleEl) {
-          titleEl.textContent = selectedFiles.length > 1
-            ? `AI가 캡처 ${i + 1}/${selectedFiles.length}장을 분석하고 있어요`
-            : 'AI가 이용내역을 분석하고 있어요';
-        }
+      // Process up to 3 screenshots concurrently for 3x faster multi-image analysis
+      const CONCURRENCY = 3;
+      let nextIdx = 0;
 
-        try {
-          const dataUrl = await resizeImageToDataUrl(selectedFiles[i], 1280, 0.85);
-          if (previewImg) previewImg.src = dataUrl;
-          const items = await analyzeSingleReceiptImage(dataUrl);
+      const worker = async () => {
+        while (nextIdx < selectedFiles.length) {
+          const currentIdx = nextIdx++;
+          const file = selectedFiles[currentIdx];
 
-          for (const raw of items) {
-            const isFake = evaluateFakeSuspect(raw);
-            const cleanDate = String(raw.date || '').trim();
-            const cleanMerch = String(raw.merchant || '').trim();
-            const normItem = {
-              date: /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ? cleanDate : getTodayISO(),
-              time: String(raw.time || '').trim(),
-              merchant: cleanMerch || '가맹점 미확인',
-              amount: Math.max(0, Math.round(Number(raw.amount) || 0)),
-              paymentMethod: normalizeMethod(raw.paymentMethod),
-              category: CATEGORY_MAP[raw.category] ? raw.category : '기타',
-              installmentMonths: Math.max(1, Math.min(60, Math.round(Number(raw.installmentMonths) || 1))),
-              payer: state.capturePayer
-            };
-            const dup = !isFake && isDuplicateCandidate(normItem, collected);
-            collected.push({
-              ...normItem,
-              isFakeSuspect: isFake,
-              isDuplicate: dup,
-              checked: !isFake && !dup
-            });
+          try {
+            const dataUrl = await resizeImageToDataUrl(file, 960, 0.78);
+            if (previewImg && currentIdx === 0) previewImg.src = dataUrl;
+            const items = await analyzeSingleReceiptImage(dataUrl);
+
+            for (const raw of items) {
+              const isFake = evaluateFakeSuspect(raw);
+              const isIncome = raw.entryType === 'income';
+              const cleanDate = String(raw.date || '').trim();
+              const cleanMerch = String(raw.merchant || '').trim();
+              const incomeCats = ['월급', '용돈', '중고판매', '상여·보너스', '이자·환급', '기타 입금'];
+              const normItem = {
+                entryType: isIncome ? 'income' : 'expense',
+                date: /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ? cleanDate : getTodayISO(),
+                time: String(raw.time || '').trim(),
+                merchant: cleanMerch || '가맹점 미확인',
+                amount: Math.max(0, Math.round(Number(raw.amount) || 0)),
+                paymentMethod: isIncome ? '현금' : normalizeMethod(raw.paymentMethod),
+                category: isIncome
+                  ? (incomeCats.includes(raw.category) ? raw.category : '기타 입금')
+                  : (CATEGORY_MAP[raw.category] ? raw.category : '기타'),
+                installmentMonths: isIncome ? 1 : Math.max(1, Math.min(60, Math.round(Number(raw.installmentMonths) || 1))),
+                payer: state.capturePayer
+              };
+              const dup = !isFake && isDuplicateCandidate(normItem, collected);
+              collected.push({
+                ...normItem,
+                isFakeSuspect: isFake,
+                isDuplicate: dup,
+                checked: !isFake && !dup
+              });
+            }
+          } catch (err) {
+            failedCount += 1;
+            lastErrorMsg = err?.message || String(err);
+            console.warn('Receipt AI analyze error:', err);
+          } finally {
+            completedCount += 1;
+            if (badgeEl) {
+              badgeEl.classList.remove('hidden');
+              badgeEl.textContent = `${completedCount} / ${selectedFiles.length}장 완료`;
+            }
+            if (titleEl) {
+              titleEl.textContent = selectedFiles.length > 1
+                ? `AI가 캡처 ${completedCount}/${selectedFiles.length}장을 고속 분석 중이에요`
+                : 'AI가 이용내역을 고속 분석하고 있어요';
+            }
           }
-        } catch (err) {
-          failedCount += 1;
-          lastErrorMsg = err?.message || String(err);
-          console.warn('Receipt AI analyze error:', err);
         }
-      }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, selectedFiles.length) }, () => worker())
+      );
 
       loadingPanel.classList.add('hidden');
 
@@ -2870,8 +2922,11 @@ service cloud.firestore {
       renderReviewList();
       const fakeCnt = collected.filter((x) => x.isFakeSuspect).length;
       const dupCnt = collected.filter((x) => x.isDuplicate).length;
+      const incCnt = collected.filter((x) => x.entryType === 'income').length;
       if (fakeCnt > 0 || dupCnt > 0) {
         showToast(`${collected.length}건 추출 (가짜의심 ${fakeCnt} · 중복 ${dupCnt})`, 'warn');
+      } else if (incCnt > 0) {
+        showToast(`지출 ${collected.length - incCnt}건 · 현금입금 ${incCnt}건 추출!`, 'ai');
       } else {
         showToast(`${collected.length}건의 내역을 추출했습니다!`, 'ai');
       }
@@ -2891,16 +2946,36 @@ service cloud.firestore {
       }
 
       if (!container) return;
+      const incomeCats = [
+        { name: '월급', emoji: '💼' },
+        { name: '용돈', emoji: '💝' },
+        { name: '중고판매', emoji: '📦' },
+        { name: '상여·보너스', emoji: '🎉' },
+        { name: '이자·환급', emoji: '🏦' },
+        { name: '기타 입금', emoji: '💰' }
+      ];
+
       container.innerHTML = state.reviewItems.map((item, idx) => {
-        const catOptions = CATEGORIES.map((c) =>
-          `<option value="${c.name}" ${item.category === c.name ? 'selected' : ''}>${c.emoji} ${c.name}</option>`
-        ).join('');
+        const isIncome = item.entryType === 'income';
+        const catOptions = isIncome
+          ? incomeCats.map((c) =>
+              `<option value="${c.name}" ${item.category === c.name ? 'selected' : ''}>${c.emoji} ${c.name}</option>`
+            ).join('')
+          : CATEGORIES.map((c) =>
+              `<option value="${c.name}" ${item.category === c.name ? 'selected' : ''}>${c.emoji} ${c.name}</option>`
+            ).join('');
 
         const cardBorderClass = item.isFakeSuspect
           ? 'border-red-400 bg-red-50/40'
           : item.isDuplicate
           ? 'border-red-300 bg-rose-50/35'
+          : isIncome
+          ? 'border-emerald-300 bg-emerald-50/35'
           : 'border-gray-100';
+
+        const typeBadgeHtml = isIncome
+          ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-extrabold">💵 현금 입금</span>`
+          : `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10px] font-bold">💸 지출</span>`;
 
         const statusBadgeHtml = item.isFakeSuspect
           ? `<span class="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-[10px] font-extrabold">❗ 가짜내역 의심</span>`
@@ -2911,17 +2986,18 @@ service cloud.firestore {
         return `
           <div class="bg-white rounded-2xl p-3.5 border ${cardBorderClass} shadow-sm space-y-2.5">
             <div class="flex items-center justify-between gap-2">
-              <label class="flex items-center gap-2 cursor-pointer flex-wrap">
+              <label class="flex items-center gap-1.5 cursor-pointer flex-wrap">
                 <input type="checkbox" ${item.checked ? 'checked' : ''} onchange="window.updateReviewItem(${idx}, 'checked', this.checked)" class="w-4 h-4 rounded accent-gray-900" />
                 <span class="text-xs font-bold text-gray-800">#${idx + 1}</span>
+                ${typeBadgeHtml}
                 ${statusBadgeHtml}
               </label>
               <button type="button" onclick="window.removeReviewItem(${idx})" class="text-xs text-gray-400 hover:text-red-500 px-1.5 py-0.5 shrink-0">삭제</button>
             </div>
 
             <div class="grid grid-cols-2 gap-2">
-              <input type="text" value="${escapeHtml(item.merchant)}" onchange="window.updateReviewItem(${idx}, 'merchant', this.value)" placeholder="가맹점" class="px-2.5 py-2 rounded-xl bg-gray-50 border border-gray-200 text-xs font-bold text-gray-900" />
-              <input type="number" inputmode="numeric" value="${item.amount}" onchange="window.updateReviewItem(${idx}, 'amount', Number(this.value))" placeholder="금액" class="px-2.5 py-2 rounded-xl bg-gray-50 border border-gray-200 text-xs font-extrabold text-gray-900 text-right" />
+              <input type="text" value="${escapeHtml(item.merchant)}" onchange="window.updateReviewItem(${idx}, 'merchant', this.value)" placeholder="${isIncome ? '입금 출처/이름' : '가맹점'}" class="px-2.5 py-2 rounded-xl bg-gray-50 border border-gray-200 text-xs font-bold text-gray-900" />
+              <input type="number" inputmode="numeric" value="${item.amount}" onchange="window.updateReviewItem(${idx}, 'amount', Number(this.value))" placeholder="금액" class="px-2.5 py-2 rounded-xl bg-gray-50 border border-gray-200 text-xs font-extrabold ${isIncome ? 'text-emerald-700' : 'text-gray-900'} text-right" />
             </div>
 
             <div class="grid grid-cols-3 gap-1.5">
@@ -2937,19 +3013,31 @@ service cloud.firestore {
                 <option value="남편" ${item.payer === '남편' ? 'selected' : ''}>👨 남편</option>
                 <option value="아내" ${item.payer === '아내' ? 'selected' : ''}>👩 아내</option>
               </select>
-              <select onchange="window.updateReviewItem(${idx}, 'paymentMethod', this.value)" class="px-2 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-[11px] font-bold text-gray-800">
-                <option value="카드" ${item.paymentMethod === '카드' ? 'selected' : ''}>💳 카드</option>
-                <option value="현금" ${item.paymentMethod === '현금' ? 'selected' : ''}>💵 현금·이체</option>
+              <select onchange="window.updateReviewItem(${idx}, 'entryType', this.value)" class="px-2 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-[11px] font-bold ${isIncome ? 'text-emerald-700' : 'text-gray-800'}">
+                <option value="expense" ${!isIncome ? 'selected' : ''}>💸 지출 등록</option>
+                <option value="income" ${isIncome ? 'selected' : ''}>💵 현금 입금</option>
               </select>
-              <select onchange="window.updateReviewItem(${idx}, 'installmentMonths', Number(this.value))" class="px-2 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-[11px] font-bold text-indigo-700">
-                <option value="1" ${item.installmentMonths === 1 ? 'selected' : ''}>일시불</option>
-                <option value="2" ${item.installmentMonths === 2 ? 'selected' : ''}>2개월 할부</option>
-                <option value="3" ${item.installmentMonths === 3 ? 'selected' : ''}>3개월 할부</option>
-                <option value="6" ${item.installmentMonths === 6 ? 'selected' : ''}>6개월 할부</option>
-                <option value="10" ${item.installmentMonths === 10 ? 'selected' : ''}>10개월 할부</option>
-                <option value="12" ${item.installmentMonths === 12 ? 'selected' : ''}>12개월 할부</option>
-              </select>
+              ${isIncome ? `
+                <div class="px-2 py-1.5 rounded-lg bg-emerald-50 border border-emerald-100 text-[11px] font-bold text-emerald-700 flex items-center justify-center">잔액 +합산</div>
+              ` : `
+                <select onchange="window.updateReviewItem(${idx}, 'paymentMethod', this.value)" class="px-2 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-[11px] font-bold text-gray-800">
+                  <option value="카드" ${item.paymentMethod === '카드' ? 'selected' : ''}>💳 카드</option>
+                  <option value="현금" ${item.paymentMethod === '현금' ? 'selected' : ''}>💵 현금·이체</option>
+                </select>
+              `}
             </div>
+            ${!isIncome ? `
+              <div>
+                <select onchange="window.updateReviewItem(${idx}, 'installmentMonths', Number(this.value))" class="w-full px-2 py-1.5 rounded-lg bg-gray-50 border border-gray-200 text-[11px] font-bold text-indigo-700">
+                  <option value="1" ${item.installmentMonths === 1 ? 'selected' : ''}>일시불</option>
+                  <option value="2" ${item.installmentMonths === 2 ? 'selected' : ''}>2개월 할부</option>
+                  <option value="3" ${item.installmentMonths === 3 ? 'selected' : ''}>3개월 할부</option>
+                  <option value="6" ${item.installmentMonths === 6 ? 'selected' : ''}>6개월 할부</option>
+                  <option value="10" ${item.installmentMonths === 10 ? 'selected' : ''}>10개월 할부</option>
+                  <option value="12" ${item.installmentMonths === 12 ? 'selected' : ''}>12개월 할부</option>
+                </select>
+              </div>
+            ` : ''}
           </div>
         `;
       }).join('');
@@ -2958,6 +3046,14 @@ service cloud.firestore {
     window.updateReviewItem = function (idx, field, val) {
       if (!state.reviewItems[idx]) return;
       state.reviewItems[idx][field] = val;
+      if (field === 'entryType') {
+        if (val === 'income') {
+          state.reviewItems[idx].category = '기타 입금';
+          state.reviewItems[idx].installmentMonths = 1;
+        } else {
+          state.reviewItems[idx].category = '식비';
+        }
+      }
       if (field !== 'checked') {
         state.reviewItems[idx].isFakeSuspect = evaluateFakeSuspect({
           date: state.reviewItems[idx].date,
@@ -3595,7 +3691,9 @@ service cloud.firestore {
 
       document.getElementById('addManualReviewRowBtn').addEventListener('click', () => {
         state.reviewItems.push({
+          entryType: 'expense',
           checked: true,
+          isFakeSuspect: false,
           isDuplicate: false,
           date: getTodayISO(),
           time: '',
@@ -3642,8 +3740,23 @@ service cloud.firestore {
           }
         }
 
+        let savedExpenseCount = 0;
+        let savedIncomeCount = 0;
+
         for (const item of toSave) {
-          await saveExpenseRecord(item);
+          if (item.entryType === 'income') {
+            await saveIncomeRecord({
+              owner: item.payer,
+              amount: item.amount,
+              source: item.merchant,
+              date: item.date,
+              category: item.category || '기타 입금'
+            });
+            savedIncomeCount += 1;
+          } else {
+            await saveExpenseRecord(item);
+            savedExpenseCount += 1;
+          }
         }
 
         if (skippedDuplicates.length > 0) {
@@ -3654,12 +3767,20 @@ service cloud.firestore {
           state.reviewItems = [];
           document.getElementById('captureReviewPanel').classList.add('hidden');
           document.getElementById('captureUploadPanel').classList.remove('hidden');
-          showToast(`${toSave.length}건 일괄 저장 완료!`, 'save');
-          switchTab('list');
+          if (savedIncomeCount > 0 && savedExpenseCount > 0) {
+            showToast(`지출 ${savedExpenseCount}건 · 현금입금 ${savedIncomeCount}건 저장 완료!`, 'save');
+            switchTab('dashboard');
+          } else if (savedIncomeCount > 0) {
+            showToast(`현금입금 ${savedIncomeCount}건 저장 완료!`, 'save');
+            switchTab('dashboard');
+          } else {
+            showToast(`${savedExpenseCount}건 일괄 저장 완료!`, 'save');
+            switchTab('list');
+          }
         }
       });
 
-      // Header Actions: Security / My Role / Settings / Profile
+      // Header & Settings / Profile / Role / Security Modals
       document.getElementById('openMyRoleBtn').addEventListener('click', () => {
         updateMyRoleHeaderUI();
         renderSecurityModal();
@@ -3668,7 +3789,7 @@ service cloud.firestore {
 
       document.querySelectorAll('.my-role-option-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
-          setMyRole(btn.dataset.myRole, false);
+          setMyRole(btn.dataset.myRole);
           closeModal('myRoleModal');
         });
       });
@@ -3679,28 +3800,111 @@ service cloud.firestore {
       });
 
       document.getElementById('copyRoomCodeBtn').addEventListener('click', (e) => {
-        const input = document.getElementById('roomCodeInput');
-        input.select();
-        document.execCommand('copy');
-        const btn = e.currentTarget;
-        btn.classList.add('btn-copied-flash');
-        setTimeout(() => btn.classList.remove('btn-copied-flash'), 900);
+        const inp = document.getElementById('roomCodeInput');
+        if (!inp) return;
+        inp.select();
+        try { document.execCommand('copy'); } catch {}
+        e.currentTarget.classList.add('btn-copied-flash');
+        setTimeout(() => e.currentTarget.classList.remove('btn-copied-flash'), 900);
         showToast('방 코드가 복사되었습니다.', 'copy');
       });
 
       document.getElementById('applyRoomCodeBtn').addEventListener('click', () => {
-        const code = document.getElementById('roomCodeInput').value.trim();
-        if (!code) return;
-        state.roomCode = code;
-        safeSetStorage('couple_room_code', code);
+        const nextCode = (document.getElementById('roomCodeInput').value || '').trim();
+        if (!nextCode) {
+          showToast('방 코드를 입력해 주세요.', 'warn');
+          return;
+        }
+        state.roomCode = nextCode;
+        safeSetStorage('couple_room_code', nextCode);
         if (state.useCloud && db) connectRoomListeners();
         closeModal('settingsModal');
-        showToast(`'${code}' 방에 연결되었습니다.`, 'save');
+        showToast(`'${nextCode}' 방으로 연결되었습니다.`, 'save');
       });
 
+      document.getElementById('headerAvatarsWrap').addEventListener('click', openProfileModal);
+      document.getElementById('coupleBannerCard').addEventListener('click', openProfileModal);
       document.getElementById('settingsToProfileBtn').addEventListener('click', () => {
         closeModal('settingsModal');
         openProfileModal();
+      });
+
+      let draftBannerPhoto = null;
+      let draftHusbandPhoto = null;
+      let draftWifePhoto = null;
+
+      document.getElementById('bannerPhotoInput').addEventListener('change', async (e) => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        draftBannerPhoto = await resizeImageToDataUrl(f, 1024, 0.8);
+        const prev = document.getElementById('bannerPhotoPreview');
+        prev.src = draftBannerPhoto;
+        prev.classList.remove('hidden');
+        document.getElementById('bannerPhotoPlaceholder').classList.add('hidden');
+        document.getElementById('clearBannerPhotoBtn').classList.remove('hidden');
+      });
+
+      document.getElementById('clearBannerPhotoBtn').addEventListener('click', () => {
+        draftBannerPhoto = '';
+        document.getElementById('bannerPhotoPreview').classList.add('hidden');
+        document.getElementById('bannerPhotoPlaceholder').classList.remove('hidden');
+        document.getElementById('clearBannerPhotoBtn').classList.add('hidden');
+      });
+
+      document.getElementById('husbandPhotoInput').addEventListener('change', async (e) => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        draftHusbandPhoto = await resizeImageToDataUrl(f, 320, 0.82);
+        const prev = document.getElementById('husbandPhotoPreview');
+        prev.src = draftHusbandPhoto;
+        prev.classList.remove('hidden');
+        document.getElementById('husbandPhotoEmoji').classList.add('hidden');
+        document.getElementById('clearHusbandPhotoBtn').classList.remove('hidden');
+      });
+
+      document.getElementById('clearHusbandPhotoBtn').addEventListener('click', () => {
+        draftHusbandPhoto = '';
+        document.getElementById('husbandPhotoPreview').classList.add('hidden');
+        document.getElementById('husbandPhotoEmoji').classList.remove('hidden');
+        document.getElementById('clearHusbandPhotoBtn').classList.add('hidden');
+      });
+
+      document.getElementById('wifePhotoInput').addEventListener('change', async (e) => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        draftWifePhoto = await resizeImageToDataUrl(f, 320, 0.82);
+        const prev = document.getElementById('wifePhotoPreview');
+        prev.src = draftWifePhoto;
+        prev.classList.remove('hidden');
+        document.getElementById('wifePhotoEmoji').classList.add('hidden');
+        document.getElementById('clearWifePhotoBtn').classList.remove('hidden');
+      });
+
+      document.getElementById('clearWifePhotoBtn').addEventListener('click', () => {
+        draftWifePhoto = '';
+        document.getElementById('wifePhotoPreview').classList.add('hidden');
+        document.getElementById('wifePhotoEmoji').classList.remove('hidden');
+        document.getElementById('clearWifePhotoBtn').classList.add('hidden');
+      });
+
+      document.getElementById('saveProfileBtn').addEventListener('click', async () => {
+        const patch = {
+          coupleTitle: (document.getElementById('profileTitleInput').value || '').trim() || '우리 부부 가계부'
+        };
+        if (draftBannerPhoto !== null) patch.bannerPhoto = draftBannerPhoto;
+        if (draftHusbandPhoto !== null) patch.husbandPhoto = draftHusbandPhoto;
+        if (draftWifePhoto !== null) patch.wifePhoto = draftWifePhoto;
+        draftBannerPhoto = null;
+        draftHusbandPhoto = null;
+        draftWifePhoto = null;
+        await saveSettingsMeta(patch);
+        closeModal('profileModal');
+        showToast('부부 프로필이 저장되었습니다.', 'save');
+      });
+
+      document.getElementById('openSecurityBtn').addEventListener('click', () => {
+        renderSecurityModal();
+        openModal('securityModal');
       });
 
       document.getElementById('settingsToSecurityBtn').addEventListener('click', () => {
@@ -3709,135 +3913,49 @@ service cloud.firestore {
         openModal('securityModal');
       });
 
-      document.getElementById('headerAvatarsWrap').addEventListener('click', openProfileModal);
-      document.getElementById('coupleBannerCard').addEventListener('click', openProfileModal);
-
-      // Profile Photo Upload & Save
-      let draftProfile = null;
-      document.getElementById('bannerPhotoInput').addEventListener('change', async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const url = await resizeImageToDataUrl(file, 960, 0.78);
-        draftProfile = { ...(draftProfile || {}), bannerPhoto: url };
-        const prev = document.getElementById('bannerPhotoPreview');
-        prev.src = url;
-        prev.classList.remove('hidden');
-        document.getElementById('bannerPhotoPlaceholder').classList.add('hidden');
-        document.getElementById('clearBannerPhotoBtn').classList.remove('hidden');
-      });
-
-      document.getElementById('clearBannerPhotoBtn').addEventListener('click', (e) => {
-        e.preventDefault();
-        draftProfile = { ...(draftProfile || {}), bannerPhoto: '' };
-        document.getElementById('bannerPhotoPreview').classList.add('hidden');
-        document.getElementById('bannerPhotoPlaceholder').classList.remove('hidden');
-        document.getElementById('clearBannerPhotoBtn').classList.add('hidden');
-      });
-
-      document.getElementById('husbandPhotoInput').addEventListener('change', async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const url = await resizeImageToDataUrl(file, 320, 0.8);
-        draftProfile = { ...(draftProfile || {}), husbandPhoto: url };
-        const prev = document.getElementById('husbandPhotoPreview');
-        prev.src = url;
-        prev.classList.remove('hidden');
-        document.getElementById('husbandPhotoEmoji').classList.add('hidden');
-        document.getElementById('clearHusbandPhotoBtn').classList.remove('hidden');
-      });
-
-      document.getElementById('clearHusbandPhotoBtn').addEventListener('click', () => {
-        draftProfile = { ...(draftProfile || {}), husbandPhoto: '' };
-        document.getElementById('husbandPhotoPreview').classList.add('hidden');
-        document.getElementById('husbandPhotoEmoji').classList.remove('hidden');
-        document.getElementById('clearHusbandPhotoBtn').classList.add('hidden');
-      });
-
-      document.getElementById('wifePhotoInput').addEventListener('change', async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const url = await resizeImageToDataUrl(file, 320, 0.8);
-        draftProfile = { ...(draftProfile || {}), wifePhoto: url };
-        const prev = document.getElementById('wifePhotoPreview');
-        prev.src = url;
-        prev.classList.remove('hidden');
-        document.getElementById('wifePhotoEmoji').classList.add('hidden');
-        document.getElementById('clearWifePhotoBtn').classList.remove('hidden');
-      });
-
-      document.getElementById('clearWifePhotoBtn').addEventListener('click', () => {
-        draftProfile = { ...(draftProfile || {}), wifePhoto: '' };
-        document.getElementById('wifePhotoPreview').classList.add('hidden');
-        document.getElementById('wifePhotoEmoji').classList.remove('hidden');
-        document.getElementById('clearWifePhotoBtn').classList.add('hidden');
-      });
-
-      document.getElementById('saveProfileBtn').addEventListener('click', async () => {
-        const title = document.getElementById('profileTitleInput').value.trim() || '우리 부부 가계부';
-        await saveSettingsMeta({ coupleTitle: title, ...(draftProfile || {}) });
-        draftProfile = null;
-        closeModal('profileModal');
-        showToast('부부 프로필이 저장되었습니다.', 'save');
-      });
-
-      // Security Modal & Auth Gate
-      document.getElementById('openSecurityBtn').addEventListener('click', () => {
-        renderSecurityModal();
-        openModal('securityModal');
-      });
-
-      ['secHusbandEmail', 'secWifeEmail'].forEach((id) => {
-        document.getElementById(id).addEventListener('input', () => {
-          state.security.husbandEmail = document.getElementById('secHusbandEmail').value.trim();
-          state.security.wifeEmail = document.getElementById('secWifeEmail').value.trim();
-          document.getElementById('serverRulesPreview').textContent = buildFirestoreRulesSnippet();
+      document.getElementById('saveSecurityBtn').addEventListener('click', async () => {
+        await saveSecurityMeta({
+          lockEnabled: document.getElementById('secLockToggle').checked,
+          husbandEmail: normalizeEmail(document.getElementById('secHusbandEmail').value),
+          wifeEmail: normalizeEmail(document.getElementById('secWifeEmail').value)
         });
+        closeModal('securityModal');
+        showToast('보안 잠금 설정이 저장되었습니다.', 'lock');
       });
 
       document.getElementById('copyRulesBtn').addEventListener('click', (e) => {
-        const rulesText = buildFirestoreRulesSnippet();
+        const rulesText = document.getElementById('serverRulesPreview')?.textContent || '';
         const ta = document.createElement('textarea');
         ta.value = rulesText;
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
+        try { document.execCommand('copy'); } catch {}
         document.body.removeChild(ta);
-        const btn = e.currentTarget;
-        btn.classList.add('btn-copied-flash');
-        setTimeout(() => btn.classList.remove('btn-copied-flash'), 900);
-        showToast('보안 규칙이 복사되었습니다.', 'copy');
-      });
-
-      document.getElementById('saveSecurityBtn').addEventListener('click', async () => {
-        await saveSecurityMeta({
-          lockEnabled: document.getElementById('secLockToggle').checked,
-          husbandEmail: document.getElementById('secHusbandEmail').value.trim(),
-          wifeEmail: document.getElementById('secWifeEmail').value.trim()
-        });
-        closeModal('securityModal');
-        showToast('보안 설정이 저장되었습니다.', 'lock');
+        e.currentTarget.classList.add('btn-copied-flash');
+        setTimeout(() => e.currentTarget.classList.remove('btn-copied-flash'), 900);
+        showToast('서버 보안 규칙이 복사되었습니다.', 'copy');
       });
 
       const handleLogout = async () => {
-        closeModal('securityModal');
         clearCachedAuthSession();
         clearAutoLoginCredential();
+        state.authUser = null;
+        state.userId = null;
         if (IS_LIVE_PROD && auth) {
           await signOut(auth).catch(() => {});
         }
-        state.authUser = null;
-        clearSubscriptions();
+        closeModal('securityModal');
         renderAuthGate();
         showToast('로그아웃되었습니다.', 'lock');
       };
+
       document.getElementById('secLogoutBtn').addEventListener('click', handleLogout);
       document.getElementById('authSwitchAccountBtn').addEventListener('click', handleLogout);
 
-      // Google & Email Sign-in
       document.getElementById('googleLoginBtn').addEventListener('click', async () => {
         showAuthError('');
         if (!IS_LIVE_PROD || !auth) {
-          completeAuthSession(state.security.husbandEmail || 'husband@example.com', 'google');
+          completeAuthSession(state.security.husbandEmail || 'husband@couple.app', 'google');
           return;
         }
         try {
@@ -3845,14 +3963,17 @@ service cloud.firestore {
           provider.setCustomParameters({ prompt: 'select_account' });
           await signInWithPopup(auth, provider);
         } catch (err) {
-          if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/cancelled-popup-request') {
-            const provider = new GoogleAuthProvider();
-            await signInWithRedirect(auth, provider).catch((e2) => showAuthError(e2.message));
-          } else if (err?.code === 'auth/unauthorized-domain') {
-            showAuthError(`Firebase 콘솔 → Authentication → 설정 → 승인된 도메인에 '${window.location.hostname}'을 추가해 주세요.`);
-          } else {
-            showAuthError(err?.message || 'Google 로그인에 실패했습니다.');
+          if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/operation-not-supported-in-this-environment') {
+            try {
+              const provider = new GoogleAuthProvider();
+              await signInWithRedirect(auth, provider);
+              return;
+            } catch (redErr) {
+              showAuthError(`Google 로그인 오류: ${redErr?.message || redErr?.code}`);
+              return;
+            }
           }
+          showAuthError(`Google 로그인 오류: ${err?.message || err?.code}`);
         }
       });
 
