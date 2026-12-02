@@ -2709,21 +2709,30 @@ service cloud.firestore {
         const exDate = String(ex.date || '').trim();
         const exTime = String(ex.time || '').trim();
         const exMerch = String(ex.merchant || '').trim().toLowerCase();
-        const exAmt = Math.round(Number(ex.amount) || 0);
+        const exAmt = parseRawAmount(ex.amount);
         if (exDate !== cDate || exMerch !== cMerch || exAmt !== cAmt) return false;
         if (cTime && exTime) return cTime === exTime;
         return true;
       });
     }
 
+    function parseRawAmount(val) {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return Math.abs(Math.round(val));
+      }
+      const digits = String(val ?? '').replace(/[^0-9.-]/g, '');
+      const num = Number(digits);
+      return Number.isFinite(num) ? Math.abs(Math.round(num)) : 0;
+    }
+
     function evaluateFakeSuspect(rawItem) {
       const rawDate = String(rawItem.date || '').trim();
       const rawMerch = String(rawItem.merchant || '').trim();
-      const amt = Math.round(Number(rawItem.amount) || 0);
+      const amt = parseRawAmount(rawItem.amount);
 
       if (amt <= 0) return true;
-      // Missing explicit date in screenshot -> genuine suspect
-      if (!rawDate || !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return true;
+      // 1원~10원 소액 계좌인증 입금 등은 가짜/인증내역 의심으로 분류
+      if (amt <= 10) return true;
       // Missing merchant/recipient completely
       if (!rawMerch || rawMerch.length < 2) return true;
 
@@ -2733,10 +2742,18 @@ service cloud.firestore {
       if (summaryLabelPattern.test(compactMerch)) return true;
       if (/^(잔액|총\s*이용|이용\s*합계|결제\s*예정|최근\s*\d+일)/.test(rawMerch)) return true;
 
+      // 적요/가맹점 칸에 실제 이름 없이 '-5900원', '+5,900원', '5900원'처럼 금액 표기만 들어간 경우 가짜내역 의심
+      if (/^[+-]?\d{1,3}(,\d{3})*원$/.test(compactMerch) || /^[+-]?\d+원$/.test(compactMerch)) return true;
+      if (/^[+-]\d[\d,]*$/.test(compactMerch)) return true;
+
       // Pure numbers are valid if they are account/auto-transfer numbers (e.g. 01392341223, 1002-123-456789)
       // Only suspect if the numeric string is literally the exact same number as the transaction amount
       const digitsOnly = compactMerch.replace(/[-원,]/g, '');
       if (/^\d+$/.test(digitsOnly) && Number(digitsOnly) === amt) return true;
+
+      // 한글·영문이 포함된 정상 가맹점명(예: DB손보약대, 토스페이, 쿠팡)이 있으면 날짜가 그룹 헤더에만 있어도 정상 거래로 인정
+      const hasRealName = /[가-힣a-zA-Z]{2,}/.test(compactMerch);
+      if (!hasRealName && (!rawDate || !/^\d{4}-\d{2}-\d{2}$/.test(rawDate))) return true;
 
       return false;
     }
@@ -2759,24 +2776,23 @@ service cloud.firestore {
 
 [매우 중요한 추출·구분·제외 규칙]
 1. 계좌 거래내역에 '+' 표시가 있거나 파란색/초록색 입금 금액으로 찍힌 내역(월급, 이체 입금, 본인 이름이나 배우자 이름으로 계좌에 입금된 건 포함)은 절대 빼먹지 말고 "entryType": "income" 으로 추출하세요! (본인 이름 이체 입금도 생활비 통장 입금이므로 반드시 포함하세요.)
-2. 카드 승인 내역이나 계좌 출금('-') 내역은 "entryType": "expense" 로 추출하세요.
-3. 은행 계좌 거래내역에서 적요(보낸분/받는분)가 '자동이체', '01392341223', '1002-123-456789'처럼 계좌번호나 거래번호 숫자로만 표기된 항목도 유효한 날짜와 금액이 함께 있다면 정상적인 실제 입출금 내역입니다! 적요가 계좌번호 숫자라는 이유만으로 누락하거나 가짜로 분류하지 말고 그대로 추출하세요.
-4. 화면 상단의 '총 이용금액', '30일간 이용금액', '결제예정금액', '합계', 그리고 은행 계좌 거래내역 옆에 작게 적힌 '잔액(남은 잔액)' 숫자는 절대 내역으로 뽑지 마세요.
-5. 결제/입금 날짜가 이미지에 실제로 적혀 있지 않으면 절대 오늘 날짜나 임의의 날짜를 지어내지 말고 "date": "" (빈 문자열)로 두세요.
-6. 가맹점명이나 입금자/이체 대상(계좌번호 적요 포함)이 이미지에 없으면 절대 '기타'라고 지어내지 말고 "merchant": "" (빈 문자열)로 두세요.
-7. 날짜가 없거나 상단 총합계·잔액 숫자를 잘못 뽑았을 때만 "isSuspectFake": true 로 표시하세요.
+2. 카드 승인 내역이나 계좌 출금('-') 내역(예: DB손보약대 -9,870원, 토스페이 -5,900원 등)은 "entryType": "expense" 로 추출하고, 가맹점명에는 금액을 제외한 순수 이름(예: "DB손보약대", "토스페이")만 넣으세요!
+3. 은행·카드 앱 스크린샷에서 날짜가 맨 위(예: '11월 23일' 또는 '2026.11.23')에 한 번만 적혀 있고 그 아래 여러 거래가 이어지는 경우, 그 날짜 헤더 아래에 있는 모든 거래에 해당 날짜를 "YYYY-MM-DD"로 똑같이 채워 넣으세요!
+4. 은행 계좌 거래내역에서 적요(보낸분/받는분)가 '자동이체', '01392341223', '1002-123-456789'처럼 계좌번호나 거래번호 숫자로만 표기된 항목도 유효한 날짜와 금액이 함께 있다면 정상적인 실제 입출금 내역입니다! 그대로 추출하세요.
+5. 화면 상단의 '총 이용금액', '30일간 이용금액', '결제예정금액', '합계', 그리고 은행 계좌 거래내역 옆에 작게 적힌 '잔액(남은 잔액)' 숫자는 절대 내역으로 뽑지 마세요.
+6. 가맹점명이나 입금자/이체 대상 없이 금액 숫자('-5900원' 등)만 덩그러니 있는 항목은 "merchant": "-5900원" 그대로 두어 앱이 가짜내역으로 걸러낼 수 있게 하세요.
 반드시 아래 JSON 배열 형식으로만 응답하세요(마크다운 백틱 없이 순수 JSON만 출력):
 [
   {
     "entryType": "expense 또는 income (입금/플러스 금액이면 반드시 'income', 결제/출금이면 'expense')",
-    "date": "YYYY-MM-DD (이미지에 날짜가 안 보이면 반드시 빈 문자열 '')",
+    "date": "YYYY-MM-DD (상단 날짜 헤더가 있으면 그 날짜를 적용, 전혀 안 보이면 빈 문자열 '')",
     "time": "HH:MM (24시간 형식, 시간 정보가 없으면 빈 문자열 '')",
-    "merchant": "가맹점명, 입금자명 또는 이체 대상 (안 보이면 빈 문자열 '')",
+    "merchant": "순수 가맹점명, 입금자명 또는 이체 대상 (금액 숫자는 제외)",
     "amount": 숫자(원 단위 정수, 부호 제외 양수, 잔액·총합계는 제외),
     "paymentMethod": "카드 또는 현금 (계좌이체/출금/현금영수증이면 '현금', 신용/체크카드면 '카드')",
     "category": "expense일 때: 식비, 카페·간식, 장보기·생활, 교통·차량, 쇼핑·의류, 주거·관리, 의료·건강, 문화·여행, 경조사·선물, 구독·통신, 기타 중 하나 / income일 때: 월급, 용돈, 중고판매, 상여·보너스, 이자·환급, 기타 입금 중 하나",
     "installmentMonths": 숫자(일시불 또는 income이면 1, 3개월 할부면 3 등),
-    "isSuspectFake": boolean(가맹점/입금자나 날짜가 없거나 잔액·총합계 숫자일 가능성이 있으면 true, 정상 거래면 false)
+    "isSuspectFake": boolean(가맹점/입금자나 날짜가 전혀 없거나 잔액·총합계 숫자일 가능성이 있으면 true, DB손보약대·토스페이 같은 정상 거래면 false)
   }
 ]`;
 
@@ -2834,7 +2850,8 @@ service cloud.firestore {
       reviewPanel.classList.add('hidden');
       loadingPanel.classList.remove('hidden');
 
-      const collected = [];
+      // Keep per-image results ordered by uploaded image index so the first occurrence stays checked
+      const resultsByImage = Array.from({ length: selectedFiles.length }, () => []);
       let failedCount = 0;
       let lastErrorMsg = '';
       let completedCount = 0;
@@ -2854,30 +2871,25 @@ service cloud.firestore {
             const items = await analyzeSingleReceiptImage(dataUrl);
 
             for (const raw of items) {
-              const isFake = evaluateFakeSuspect(raw);
+              const parsedAmt = parseRawAmount(raw.amount);
+              const isFake = evaluateFakeSuspect({ ...raw, amount: parsedAmt });
               const isIncome = raw.entryType === 'income';
               const cleanDate = String(raw.date || '').trim();
               const cleanMerch = String(raw.merchant || '').trim();
               const incomeCats = ['월급', '용돈', '중고판매', '상여·보너스', '이자·환급', '기타 입금'];
-              const normItem = {
+              resultsByImage[currentIdx].push({
                 entryType: isIncome ? 'income' : 'expense',
                 date: /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ? cleanDate : getTodayISO(),
                 time: String(raw.time || '').trim(),
                 merchant: cleanMerch || '가맹점 미확인',
-                amount: Math.max(0, Math.round(Number(raw.amount) || 0)),
+                amount: parsedAmt,
                 paymentMethod: isIncome ? '현금' : normalizeMethod(raw.paymentMethod),
                 category: isIncome
                   ? (incomeCats.includes(raw.category) ? raw.category : '기타 입금')
                   : (CATEGORY_MAP[raw.category] ? raw.category : '기타'),
                 installmentMonths: isIncome ? 1 : Math.max(1, Math.min(60, Math.round(Number(raw.installmentMonths) || 1))),
-                payer: state.capturePayer
-              };
-              const dup = !isFake && isDuplicateCandidate(normItem, collected);
-              collected.push({
-                ...normItem,
-                isFakeSuspect: isFake,
-                isDuplicate: dup,
-                checked: !isFake && !dup
+                payer: state.capturePayer,
+                isFakeSuspect: isFake
               });
             }
           } catch (err) {
@@ -2902,6 +2914,20 @@ service cloud.firestore {
       await Promise.all(
         Array.from({ length: Math.min(CONCURRENCY, selectedFiles.length) }, () => worker())
       );
+
+      // Evaluate duplicates sequentially in image order:
+      // 1st occurrence -> checked: true (normal), 2nd+ overlapping occurrence -> isDuplicate: true, checked: false
+      const collected = [];
+      for (const imgItems of resultsByImage) {
+        for (const normItem of imgItems) {
+          const dup = !normItem.isFakeSuspect && isDuplicateCandidate(normItem, collected);
+          collected.push({
+            ...normItem,
+            isDuplicate: dup,
+            checked: !normItem.isFakeSuspect && !dup
+          });
+        }
+      }
 
       loadingPanel.classList.add('hidden');
 
