@@ -1556,6 +1556,14 @@
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     }
 
+    function normalizeDateToCurrentYearIf2024(dateStr) {
+      const s = String(dateStr || '').trim();
+      if (/^2024-\d{2}-\d{2}$/.test(s)) {
+        return `${new Date().getFullYear()}-${s.slice(5)}`;
+      }
+      return s;
+    }
+
     function escapeHtml(str) {
       return String(str || '')
         .replace(/&/g, '&amp;')
@@ -1753,7 +1761,14 @@
 
       roomUnsubscribers.push(
         onSnapshot(getRoomCollection('expenses'), (snap) => {
-          state.expenses = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          state.expenses = snap.docs.map((d) => {
+            const raw = d.data();
+            const fixedDate = normalizeDateToCurrentYearIf2024(raw.date);
+            if (fixedDate !== raw.date) {
+              setDoc(doc(getRoomCollection('expenses'), d.id), { date: fixedDate }, { merge: true }).catch(() => {});
+            }
+            return { id: d.id, ...raw, date: fixedDate };
+          });
           scheduleRender();
         }, (err) => console.warn('expenses sync:', err))
       );
@@ -1767,7 +1782,14 @@
 
       roomUnsubscribers.push(
         onSnapshot(getRoomCollection('incomes'), (snap) => {
-          state.incomes = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          state.incomes = snap.docs.map((d) => {
+            const raw = d.data();
+            const fixedDate = normalizeDateToCurrentYearIf2024(raw.date);
+            if (fixedDate !== raw.date) {
+              setDoc(doc(getRoomCollection('incomes'), d.id), { date: fixedDate }, { merge: true }).catch(() => {});
+            }
+            return { id: d.id, ...raw, date: fixedDate };
+          });
           scheduleRender();
         }, (err) => console.warn('incomes sync:', err))
       );
@@ -1816,7 +1838,7 @@
     // =========================================================================
     async function saveExpenseRecord(data) {
       const clean = {
-        date: String(data.date || getTodayISO()).trim(),
+        date: normalizeDateToCurrentYearIf2024(String(data.date || getTodayISO()).trim()),
         time: String(data.time || '').trim(),
         merchant: String(data.merchant || '사용처').trim(),
         amount: Math.max(0, Math.round(Number(data.amount) || 0)),
@@ -1895,7 +1917,7 @@
         owner: normalizePayer(data.owner),
         amount: Math.max(0, Math.round(Number(data.amount) || 0)),
         source: String(data.source || '입금').trim(),
-        date: String(data.date || getTodayISO()).trim(),
+        date: normalizeDateToCurrentYearIf2024(String(data.date || getTodayISO()).trim()),
         category: String(data.category || '월급').trim()
       };
 
@@ -2905,21 +2927,23 @@ service cloud.firestore {
       const apiKey = DEPLOY_CONFIG.geminiApiKey;
       const base64Data = dataUrl.split(',')[1];
       const mimeType = dataUrl.split(';')[0].replace('data:', '') || 'image/jpeg';
+      const currentYear = new Date().getFullYear();
 
       const prompt = `당신은 한국 부부 가계부 정산 전문가입니다. 업로드된 카드 승인 내역, 은행 계좌 입출금·이체 내역, 쇼핑몰 결제 내역 스크린샷에서 **실제 개별 결제/출금 내역(expense)과 현금/계좌 입금 내역(income)을 모두** 정확히 추출하세요.
 
 [매우 중요한 추출·구분·제외 규칙]
-1. 계좌 거래내역에 '+' 표시가 있거나 파란색/초록색 입금 금액으로 찍힌 내역(월급, 이체 입금, 본인 이름이나 배우자 이름으로 계좌에 입금된 건 포함)은 절대 빼먹지 말고 "entryType": "income" 으로 추출하세요! (본인 이름 이체 입금도 생활비 통장 입금이므로 반드시 포함하세요.)
-2. 카드 승인 내역이나 계좌 출금('-') 내역(예: DB손보약대 -9,870원, 토스페이 -5,900원 등)은 "entryType": "expense" 로 추출하고, 가맹점명에는 금액을 제외한 순수 이름(예: "DB손보약대", "토스페이")만 넣으세요!
-3. 은행·카드 앱 스크린샷에서 날짜가 맨 위(예: '11월 23일' 또는 '2026.11.23')에 한 번만 적혀 있고 그 아래 여러 거래가 이어지는 경우, 그 날짜 헤더 아래에 있는 모든 거래에 해당 날짜를 "YYYY-MM-DD"로 똑같이 채워 넣으세요!
-4. 은행 계좌 거래내역에서 적요(보낸분/받는분)가 '자동이체', '01392341223', '1002-123-456789'처럼 계좌번호나 거래번호 숫자로만 표기된 항목도 유효한 날짜와 금액이 함께 있다면 정상적인 실제 입출금 내역입니다! 그대로 추출하세요.
-5. 화면 상단의 '총 이용금액', '30일간 이용금액', '결제예정금액', '합계', 그리고 은행 계좌 거래내역 옆에 작게 적힌 '잔액(남은 잔액)' 숫자는 절대 내역으로 뽑지 마세요.
-6. 가맹점명이나 입금자/이체 대상 없이 금액 숫자('-5900원' 등)만 덩그러니 있는 항목은 "merchant": "-5900원" 그대로 두어 앱이 가짜내역으로 걸러낼 수 있게 하세요.
+1. 연도 기준: 올해는 **${currentYear}년**입니다. 스크린샷에 연도 없이 '11월 28일', '12.02'처럼 월/일만 적혀 있으면 반드시 **${currentYear}년("${currentYear}-MM-DD")**으로 출력하세요. 절대 2024년이나 다른 과거 연도로 추측하지 마세요.
+2. 계좌 거래내역에 '+' 표시가 있거나 파란색/초록색 입금 금액으로 찍힌 내역(월급, 이체 입금, 본인 이름이나 배우자 이름으로 계좌에 입금된 건 포함)은 절대 빼먹지 말고 "entryType": "income" 으로 추출하세요! (본인 이름 이체 입금도 생활비 통장 입금이므로 반드시 포함하세요.)
+3. 카드 승인 내역이나 계좌 출금('-') 내역(예: DB손보약대 -9,870원, 토스페이 -5,900원 등)은 "entryType": "expense" 로 추출하고, 가맹점명에는 금액을 제외한 순수 이름(예: "DB손보약대", "토스페이")만 넣으세요!
+4. 은행·카드 앱 스크린샷에서 날짜가 맨 위(예: '11월 23일' 또는 '${currentYear}.11.23')에 한 번만 적혀 있고 그 아래 여러 거래가 이어지는 경우, 그 날짜 헤더 아래에 있는 모든 거래에 해당 날짜를 "${currentYear}-MM-DD"로 똑같이 채워 넣으세요!
+5. 은행 계좌 거래내역에서 적요(보낸분/받는분)가 '자동이체', '01392341223', '1002-123-456789'처럼 계좌번호나 거래번호 숫자로만 표기된 항목도 유효한 날짜와 금액이 함께 있다면 정상적인 실제 입출금 내역입니다! 그대로 추출하세요.
+6. 화면 상단의 '총 이용금액', '30일간 이용금액', '결제예정금액', '합계', 그리고 은행 계좌 거래내역 옆에 작게 적힌 '잔액(남은 잔액)' 숫자는 절대 내역으로 뽑지 마세요.
+7. 가맹점명이나 입금자/이체 대상 없이 금액 숫자('-5900원' 등)만 덩그러니 있는 항목은 "merchant": "-5900원" 그대로 두어 앱이 가짜내역으로 걸러낼 수 있게 하세요.
 반드시 아래 JSON 배열 형식으로만 응답하세요(마크다운 백틱 없이 순수 JSON만 출력):
 [
   {
     "entryType": "expense 또는 income (입금/플러스 금액이면 반드시 'income', 결제/출금이면 'expense')",
-    "date": "YYYY-MM-DD (상단 날짜 헤더가 있으면 그 날짜를 적용, 전혀 안 보이면 빈 문자열 '')",
+    "date": "${currentYear}-MM-DD (상단 날짜 헤더가 있으면 그 날짜를 적용, 전혀 안 보이면 빈 문자열 '')",
     "time": "HH:MM (24시간 형식, 시간 정보가 없으면 빈 문자열 '')",
     "merchant": "순수 가맹점명, 입금자명 또는 이체 대상 (금액 숫자는 제외)",
     "amount": 숫자(원 단위 정수, 부호 제외 양수, 잔액·총합계는 제외),
@@ -2930,38 +2954,54 @@ service cloud.firestore {
   }
 ]`;
 
-      const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: prompt },
-              { inline_data: { mime_type: mimeType, data: base64Data } }
-            ]
-          }],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-            thinkingConfig: { thinkingBudget: 0 }
-          }
-        })
-      });
+      const modelsToTry = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
+      let lastErr = null;
 
-      if (!res.ok) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const modelName = modelsToTry[Math.min(attempt, modelsToTry.length - 1)];
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+        const genConfig = {
+          temperature: 0.1,
+          responseMimeType: 'application/json'
+        };
+        if (modelName.startsWith('gemini-3')) {
+          genConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: prompt },
+                { inline_data: { mime_type: mimeType, data: base64Data } }
+              ]
+            }],
+            generationConfig: genConfig
+          })
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const cleaned = rawText.replace(/```json|```/gi, '').trim();
+          const parsed = JSON.parse(cleaned);
+          return Array.isArray(parsed) ? parsed : [];
+        }
+
         const errText = await res.text().catch(() => '');
-        throw new Error(`HTTP ${res.status}: ${errText.slice(0, 120)}`);
+        lastErr = new Error(res.status === 429 ? '요청 한도 초과(429) - 잠시 후 다시 시도' : `HTTP ${res.status}: ${errText.slice(0, 90)}`);
+        if (res.status === 429 || res.status >= 500) {
+          await new Promise((r) => setTimeout(r, 1800 * (attempt + 1)));
+          continue;
+        }
+        break;
       }
 
-      const data = await res.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-      const cleaned = rawText.replace(/```json|```/gi, '').trim();
-      const parsed = JSON.parse(cleaned);
-      return Array.isArray(parsed) ? parsed : [];
+      throw lastErr || new Error('이미지 분석 실패');
     }
 
     async function handleCaptureFilesUpload(fileList) {
@@ -2990,8 +3030,8 @@ service cloud.firestore {
       let lastErrorMsg = '';
       let completedCount = 0;
 
-      // Process up to 3 screenshots concurrently for 3x faster multi-image analysis
-      const CONCURRENCY = 3;
+      // Sequential processing with brief spacing prevents Gemini API 429 rate-limit bursts
+      const CONCURRENCY = 1;
       let nextIdx = 0;
 
       const worker = async () => {
@@ -3000,6 +3040,9 @@ service cloud.firestore {
           const file = selectedFiles[currentIdx];
 
           try {
+            if (currentIdx > 0) {
+              await new Promise((r) => setTimeout(r, 700));
+            }
             const dataUrl = await resizeImageToDataUrl(file, 960, 0.78);
             if (previewImg && currentIdx === 0) previewImg.src = dataUrl;
             const items = await analyzeSingleReceiptImage(dataUrl);
@@ -3009,7 +3052,7 @@ service cloud.firestore {
               const fakeReason = getFakeSuspectReason({ ...raw, amount: parsedAmt });
               const isFake = Boolean(fakeReason);
               const isIncome = raw.entryType === 'income';
-              const cleanDate = String(raw.date || '').trim();
+              const cleanDate = normalizeDateToCurrentYearIf2024(String(raw.date || '').trim());
               const cleanMerch = String(raw.merchant || '').trim();
               const incomeCats = ['월급', '용돈', '중고판매', '상여·보너스', '이자·환급', '기타 입금'];
               resultsByImage[currentIdx].push({
