@@ -2085,41 +2085,27 @@
     }
 
     // Calculate real-time cash balance:
-    // (All cumulative cash inflows up to selected month)
-    // - (All cumulative cash/transfer outflows up to selected month)
+    // (All registered cash inflows across all months)
+    // - (All registered cash/transfer outflows across all months)
     // - (Selected month's scheduled billing: prev month card + current month installment + fixed)
     function getCumulativeCashBalance(year, month) {
-      const targetIdx = year * 12 + (month - 1);
-      let startIdx = targetIdx;
-
-      for (const inc of state.incomes) {
-        const parts = String(inc.date || '').split('-');
-        if (parts.length >= 2 && Number(parts[0]) && Number(parts[1])) {
-          const idx = Number(parts[0]) * 12 + (Number(parts[1]) - 1);
-          if (idx < startIdx) startIdx = idx;
-        }
-      }
-      for (const exp of state.expenses) {
-        const parts = String(exp.date || '').split('-');
-        if (parts.length >= 2 && Number(parts[0]) && Number(parts[1])) {
-          const idx = Number(parts[0]) * 12 + (Number(parts[1]) - 1);
-          if (idx < startIdx) startIdx = idx;
-        }
-      }
-
       let totalInHusband = 0;
       let totalInWife = 0;
+      for (const inc of state.incomes) {
+        const amt = Math.max(0, Math.round(Number(inc.amount) || 0));
+        if (normalizePayer(inc.owner) === '아내') totalInWife += amt;
+        else totalInHusband += amt;
+      }
+
       let totalOutHusband = 0;
       let totalOutWife = 0;
-
-      for (let idx = startIdx; idx <= targetIdx; idx += 1) {
-        const y = Math.floor(idx / 12);
-        const m = (idx % 12) + 1;
-        const cf = getMonthlyCashFlow(y, m);
-        totalInHusband += cf.inHusband;
-        totalInWife += cf.inWife;
-        totalOutHusband += cf.outHusband;
-        totalOutWife += cf.outWife;
+      for (const exp of state.expenses) {
+        const rounds = Math.max(1, Math.round(Number(exp.installmentMonths) || 1));
+        if (rounds === 1 && normalizeMethod(exp.paymentMethod) === '현금') {
+          const amt = Math.max(0, Math.round(Number(exp.amount) || 0));
+          if (normalizePayer(exp.payer) === '아내') totalOutWife += amt;
+          else totalOutHusband += amt;
+        }
       }
 
       const currentBill = getBillingSummaryForMonth(year, month);
@@ -3407,12 +3393,22 @@ service cloud.firestore {
       if (list.length === 0) {
         box.innerHTML = `<p class="text-xs text-gray-400 text-center py-8">등록된 현금 입금 내역이 없습니다.</p>`;
       } else {
+        const currentYm = getYearMonthKey(state.year, state.month);
         box.innerHTML = list.map((inc) => {
           const owner = normalizePayer(inc.owner);
+          const dateStr = String(inc.date || '');
+          const isCurrentMonth = dateStr.startsWith(currentYm);
+          const monthParts = dateStr.split('-');
+          const monthTag = monthParts.length >= 2
+            ? `<span class="px-1.5 py-0.5 rounded-md ${isCurrentMonth ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'} text-[10px] font-bold">${Number(monthParts[0])}년 ${Number(monthParts[1])}월 반영</span>`
+            : '';
           return `
             <div onclick="window.openEditIncomeModal('${escapeHtml(inc.id)}')" class="p-3 rounded-2xl bg-gray-50 hover:bg-gray-100 border border-gray-100 flex items-center justify-between gap-2 cursor-pointer">
               <div class="min-w-0">
-                <p class="text-xs font-bold text-gray-900 truncate">${escapeHtml(inc.source)}</p>
+                <div class="flex items-center gap-1.5">
+                  <p class="text-xs font-bold text-gray-900 truncate">${escapeHtml(inc.source)}</p>
+                  ${monthTag}
+                </div>
                 <p class="text-[11px] text-gray-400 mt-0.5">${owner === '아내' ? '👩 아내' : '👨 남편'} · ${escapeHtml(inc.date)} · ${escapeHtml(inc.category || '입금')}</p>
               </div>
               <span class="text-xs font-extrabold text-emerald-700 shrink-0">+${formatKRW(inc.amount)}</span>
