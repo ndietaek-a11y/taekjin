@@ -2085,10 +2085,9 @@
     }
 
     // Calculate real-time cash balance:
-    // (All registered cash inflows across all months)
-    // - (All registered cash/transfer outflows across all months)
-    // - (Selected month's scheduled billing: prev month card + current month installment + fixed)
-    function getCumulativeCashBalance(year, month) {
+    // Purely (All registered cash inflows) - (All registered cash/transfer outflows)
+    // Card billing is NOT deducted here to avoid double-counting when card payments are withdrawn from bank accounts
+    function getCumulativeCashBalance() {
       let totalInHusband = 0;
       let totalInWife = 0;
       for (const inc of state.incomes) {
@@ -2108,9 +2107,8 @@
         }
       }
 
-      const currentBill = getBillingSummaryForMonth(year, month);
-      const cumHusband = totalInHusband - totalOutHusband - currentBill.husbandTotal;
-      const cumWife = totalInWife - totalOutWife - currentBill.wifeTotal;
+      const cumHusband = totalInHusband - totalOutHusband;
+      const cumWife = totalInWife - totalOutWife;
 
       return {
         cumHusband,
@@ -2360,9 +2358,9 @@ service cloud.firestore {
       }
       bar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
 
-      // Real-Time Cash Balance Card (Cumulative across months up to selected month)
+      // Real-Time Cash Balance Card (Pure cash inflows - cash outflows)
       const cf = getMonthlyCashFlow(state.year, state.month);
-      const cum = getCumulativeCashBalance(state.year, state.month);
+      const cum = getCumulativeCashBalance();
 
       document.querySelectorAll('.cash-scope-btn').forEach((btn) => {
         const active = btn.dataset.cashScope === state.cashScope;
@@ -2378,7 +2376,7 @@ service cloud.firestore {
       const displayOut = scope === '남편' ? cf.outHusband : scope === '아내' ? cf.outWife : cf.outTotal;
 
       document.getElementById('dashCashScopeLabel').textContent =
-        scope === '공동' ? `${state.month}월 기준 부부 누적 현금 잔액` : `${state.month}월 기준 ${scope} 누적 현금 잔액`;
+        scope === '공동' ? '부부 현금 잔액' : `${scope} 현금 잔액`;
       const scopedAllIncomes = scope === '공동'
         ? state.incomes
         : state.incomes.filter((inc) => normalizePayer(inc.owner) === scope);
@@ -2401,7 +2399,7 @@ service cloud.firestore {
 
       document.getElementById('dashCashMonthIn').textContent = `+${formatKRW(displayIn)}`;
       document.getElementById('dashCashThisBillLabel').textContent = `${state.month}월 결제예정`;
-      document.getElementById('dashCashThisBillAmt').textContent = `-${formatKRW(displayBill)}`;
+      document.getElementById('dashCashThisBillAmt').textContent = `${formatKRW(displayBill)}`;
       document.getElementById('dashCashMonthOut').textContent = `-${formatKRW(displayOut)}`;
 
       // Next Month Expected Payment Card
