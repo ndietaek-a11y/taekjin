@@ -283,11 +283,11 @@
           <div class="flex items-center justify-between gap-2">
             <div>
               <h3 class="text-sm font-bold text-gray-900">💵 실시간 현금 보유 잔액</h3>
-              <p class="text-[11px] text-gray-400 mt-0.5">누적 현금 잔액 (매월 자동 이월 · 적금·지출 반영)</p>
+              <p class="text-[11px] text-gray-400 mt-0.5">누적 현금 잔액 (매월 자동 이월 · 실제 통장 잔액 보정 가능)</p>
             </div>
-            <button id="openAddIncomeBtn" type="button" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 shrink-0 btn-primary-react">
-              <i data-lucide="plus" class="w-3.5 h-3.5"></i>
-              <span>현금 입금</span>
+            <button id="openAdjustCashBtn" type="button" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 shrink-0 btn-primary-react">
+              <i data-lucide="pencil" class="w-3.5 h-3.5"></i>
+              <span>현금 수정</span>
             </button>
           </div>
 
@@ -1173,6 +1173,49 @@
     </div>
   </div>
 
+  <!-- 9-D. Real Cash Balance Adjustment Modal (실제 현금 보유 잔액 직접 수정) -->
+  <div id="adjustCashModal" class="hidden fixed inset-0 z-50 bg-black/45 flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="modal-card-anim bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl p-6 shadow-xl max-h-[90vh] overflow-y-auto pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
+      <div class="flex items-center justify-between mb-4">
+        <div>
+          <h3 class="text-base font-bold text-gray-900">✏️ 실제 현금 보유 잔액 수정</h3>
+          <p class="text-[11px] text-gray-400 mt-0.5">기존 통장 잔액이 반영되도록 현재 실제 잔액을 맞춰주세요</p>
+        </div>
+        <button type="button" onclick="closeModal('adjustCashModal')" class="p-1.5 rounded-full hover:bg-gray-100 text-gray-400">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <form id="adjustCashForm" class="space-y-4">
+        <div class="rounded-2xl bg-husband-bg/60 border border-blue-100 p-3.5 space-y-1.5">
+          <div class="flex items-center justify-between">
+            <label for="adjustHusbandCashInput" class="text-xs font-bold text-husband-text">👨 남편 실제 현금 잔액 (원)</label>
+            <span id="adjustHusbandCurrentHint" class="text-[11px] text-gray-500">현재 0원</span>
+          </div>
+          <input id="adjustHusbandCashInput" type="number" inputmode="numeric" required placeholder="실제 통장 잔액 입력" class="w-full px-3.5 py-2.5 rounded-xl bg-white border border-blue-200 text-base font-extrabold text-gray-900 focus:outline-none focus:border-blue-500" />
+        </div>
+
+        <div class="rounded-2xl bg-wife-bg/60 border border-pink-100 p-3.5 space-y-1.5">
+          <div class="flex items-center justify-between">
+            <label for="adjustWifeCashInput" class="text-xs font-bold text-wife-text">👩 아내 실제 현금 잔액 (원)</label>
+            <span id="adjustWifeCurrentHint" class="text-[11px] text-gray-500">현재 0원</span>
+          </div>
+          <input id="adjustWifeCashInput" type="number" inputmode="numeric" required placeholder="실제 통장 잔액 입력" class="w-full px-3.5 py-2.5 rounded-xl bg-white border border-pink-200 text-base font-extrabold text-gray-900 focus:outline-none focus:border-pink-500" />
+        </div>
+
+        <div class="rounded-xl bg-gray-50 px-3.5 py-2.5 flex items-center justify-between text-xs">
+          <span class="font-semibold text-gray-500">💑 부부 합산 현금 잔액</span>
+          <span id="adjustTotalPreviewText" class="font-extrabold text-emerald-700">0원</span>
+        </div>
+
+        <div class="flex items-center gap-2 pt-1">
+          <button id="openIncomeFromAdjustBtn" type="button" class="px-3.5 py-3.5 rounded-2xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs shrink-0">+ 입금 등록</button>
+          <button type="submit" class="flex-1 py-3.5 rounded-2xl bg-gray-900 hover:bg-gray-800 text-white font-bold text-sm btn-primary-react">잔액 저장하기</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 10. Couple 2-Person Auth Gate Overlay -->
   <div id="authGateOverlay" class="fixed inset-0 z-50 bg-[#f7f8fa] flex flex-col items-center justify-center p-5 overflow-y-auto">
     <div class="w-full max-w-sm bg-white rounded-3xl p-6 shadow-[0_8px_30px_rgba(0,0,0,0.06)] border border-gray-100 space-y-5 my-auto">
@@ -1455,7 +1498,9 @@
         coupleTitle: '우리 부부 가계부',
         bannerPhoto: '',
         husbandPhoto: '',
-        wifePhoto: ''
+        wifePhoto: '',
+        husbandCashOffset: 0,
+        wifeCashOffset: 0
       },
       security: {
         lockEnabled: true,
@@ -2085,7 +2130,7 @@
     }
 
     // Calculate real-time cash balance:
-    // Purely (All registered cash inflows) - (All registered cash/transfer outflows)
+    // (Initial cash offset + All registered cash inflows) - (All registered cash/transfer outflows)
     // Card billing is NOT deducted here to avoid double-counting when card payments are withdrawn from bank accounts
     function getCumulativeCashBalance() {
       let totalInHusband = 0;
@@ -2107,10 +2152,17 @@
         }
       }
 
-      const cumHusband = totalInHusband - totalOutHusband;
-      const cumWife = totalInWife - totalOutWife;
+      const rawHusband = totalInHusband - totalOutHusband;
+      const rawWife = totalInWife - totalOutWife;
+      const offsetHusband = Math.round(Number(state.settings.husbandCashOffset) || 0);
+      const offsetWife = Math.round(Number(state.settings.wifeCashOffset) || 0);
+
+      const cumHusband = rawHusband + offsetHusband;
+      const cumWife = rawWife + offsetWife;
 
       return {
+        rawHusband,
+        rawWife,
         cumHusband,
         cumWife,
         cumTotal: cumHusband + cumWife
@@ -3573,8 +3625,44 @@ service cloud.firestore {
         });
       });
 
-      // Cash Income Modals
-      document.getElementById('openAddIncomeBtn').addEventListener('click', openAddIncomeModal);
+      // Cash Balance Adjustment & Income Modals
+      const updateAdjustCashPreview = () => {
+        const hVal = Math.round(Number(document.getElementById('adjustHusbandCashInput').value) || 0);
+        const wVal = Math.round(Number(document.getElementById('adjustWifeCashInput').value) || 0);
+        document.getElementById('adjustTotalPreviewText').textContent = formatKRW(hVal + wVal);
+      };
+
+      document.getElementById('openAdjustCashBtn').addEventListener('click', () => {
+        const cum = getCumulativeCashBalance();
+        document.getElementById('adjustHusbandCashInput').value = cum.cumHusband;
+        document.getElementById('adjustWifeCashInput').value = cum.cumWife;
+        document.getElementById('adjustHusbandCurrentHint').textContent = `현재 ${formatKRW(cum.cumHusband)}`;
+        document.getElementById('adjustWifeCurrentHint').textContent = `현재 ${formatKRW(cum.cumWife)}`;
+        updateAdjustCashPreview();
+        openModal('adjustCashModal');
+      });
+
+      document.getElementById('adjustHusbandCashInput').addEventListener('input', updateAdjustCashPreview);
+      document.getElementById('adjustWifeCashInput').addEventListener('input', updateAdjustCashPreview);
+
+      document.getElementById('openIncomeFromAdjustBtn').addEventListener('click', () => {
+        closeModal('adjustCashModal');
+        openAddIncomeModal();
+      });
+
+      document.getElementById('adjustCashForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const cum = getCumulativeCashBalance();
+        const targetHusband = Math.round(Number(document.getElementById('adjustHusbandCashInput').value) || 0);
+        const targetWife = Math.round(Number(document.getElementById('adjustWifeCashInput').value) || 0);
+        await saveSettingsMeta({
+          husbandCashOffset: targetHusband - cum.rawHusband,
+          wifeCashOffset: targetWife - cum.rawWife
+        });
+        closeModal('adjustCashModal');
+        showToast('실제 현금 보유 잔액이 반영되었습니다.', 'save');
+      });
+
       document.getElementById('openIncomeListBtn').addEventListener('click', openIncomeListModal);
       document.getElementById('incomeListAddBtn').addEventListener('click', () => {
         closeModal('incomeListModal');
